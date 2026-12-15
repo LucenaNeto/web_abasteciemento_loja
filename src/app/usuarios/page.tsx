@@ -16,6 +16,7 @@ type Row = {
   isActive: boolean | 0 | 1;
   createdAt: string;
   updatedAt: string;
+  units?: { id: number; code: string; name: string; isPrimary: boolean }[];
 };
 
 type UnitRow = {
@@ -64,8 +65,25 @@ export default function UsuariosPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status, isAdmin]);
 
+  // unidades para o filtro (inclui inativas: usuários antigos ainda podem estar vinculados a elas)
+  const [filterUnits, setFilterUnits] = useState<UnitRow[]>([]);
+  useEffect(() => {
+    if (status !== "authenticated" || !isAdmin) return;
+    (async () => {
+      try {
+        const r = await fetch("/api/units?active=all", { cache: "no-store" });
+        const j = await safeJson(r);
+        if (r.ok) setFilterUnits((j?.data ?? []) as UnitRow[]);
+      } catch {
+        /* o filtro de unidade fica só com "Todas" */
+      }
+    })();
+  }, [status, isAdmin]);
+
   // filtros
   const [q, setQ] = useState("");
+  const [qDebounced, setQDebounced] = useState("");
+  const [unitFilter, setUnitFilter] = useState<string>("all"); // "all" | "none" | id da unidade
   const [roleFilter, setRoleFilter] = useState<"all" | Role>("all");
   const [active, setActive] = useState<"all" | "true" | "false">("all");
   const [page, setPage] = useState(1);
@@ -108,15 +126,28 @@ export default function UsuariosPage() {
   const [savingEdit, setSavingEdit] = useState(false);
   const [editErr, setEditErr] = useState<string | null>(null);
 
+  // busca enquanto digita, mas só depois de 300 ms sem digitar (evita uma consulta por letra)
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setQDebounced((prev) => {
+        const next = q.trim();
+        if (next !== prev) setPage(1);
+        return next;
+      });
+    }, 300);
+    return () => clearTimeout(t);
+  }, [q]);
+
   const query = useMemo(() => {
     const usp = new URLSearchParams();
-    if (q.trim()) usp.set("q", q.trim());
+    if (qDebounced) usp.set("q", qDebounced);
+    if (unitFilter !== "all") usp.set("unitId", unitFilter);
     if (roleFilter !== "all") usp.set("role", roleFilter);
     if (active !== "all") usp.set("active", active);
     usp.set("page", String(page));
     usp.set("pageSize", String(pageSize));
     return usp.toString();
-  }, [q, roleFilter, active, page, pageSize]);
+  }, [qDebounced, unitFilter, roleFilter, active, page, pageSize]);
 
   async function load() {
     setLoading(true);
@@ -141,6 +172,17 @@ export default function UsuariosPage() {
   }, [status, isAdmin, query]);
 
   function resetAndReload() {
+    setQDebounced(q.trim());
+    setPage(1);
+  }
+
+  const hasFilters = q.trim() !== "" || unitFilter !== "all" || roleFilter !== "all" || active !== "all";
+  function clearFilters() {
+    setQ("");
+    setQDebounced("");
+    setUnitFilter("all");
+    setRoleFilter("all");
+    setActive("all");
     setPage(1);
   }
 
@@ -384,7 +426,7 @@ export default function UsuariosPage() {
 
         {/* Filtros */}
         <section className="mt-6 rounded-2xl border border-gray-200 bg-white p-4">
-          <div className="grid gap-3 sm:grid-cols-5 sm:items-end">
+          <div className="grid gap-3 sm:grid-cols-6 sm:items-end">
             <div className="sm:col-span-2">
               <label className="block text-sm font-medium text-gray-700">Buscar</label>
               <input
@@ -394,6 +436,26 @@ export default function UsuariosPage() {
                 onChange={(e) => setQ(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && resetAndReload()}
               />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700">Unidade</label>
+              <select
+                className="mt-1 w-full rounded-xl border px-3 py-2"
+                value={unitFilter}
+                onChange={(e) => {
+                  setUnitFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Todas</option>
+                <option value="none">Sem unidade</option>
+                {filterUnits.map((u) => (
+                  <option key={u.id} value={String(u.id)}>
+                    {u.code} — {u.name}
+                    {truthy(u.isActive) ? "" : " (inativa)"}
+                  </option>
+                ))}
+              </select>
             </div>
             <div>
               <label className="block text-sm font-medium text-gray-700">Papel</label>
@@ -428,10 +490,11 @@ export default function UsuariosPage() {
             </div>
             <div>
               <button
-                onClick={resetAndReload}
-                className="w-full rounded-xl bg-brand-800 px-4 py-2 text-white hover:bg-brand-700"
+                onClick={clearFilters}
+                disabled={!hasFilters}
+                className="w-full rounded-xl border px-4 py-2 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
               >
-                Aplicar filtros
+                Limpar filtros
               </button>
             </div>
           </div>
@@ -447,6 +510,7 @@ export default function UsuariosPage() {
                   <th className="px-4 py-3">Nome</th>
                   <th className="px-4 py-3">E-mail</th>
                   <th className="px-4 py-3">Papel</th>
+                  <th className="px-4 py-3">Unidades</th>
                   <th className="px-4 py-3">Ativo</th>
                   <th className="px-4 py-3">Criado em</th>
                   <th className="px-4 py-3">Ações</th>
@@ -455,19 +519,19 @@ export default function UsuariosPage() {
               <tbody>
                 {loading ? (
                   <tr>
-                    <td className="px-4 py-6 text-center" colSpan={7}>
+                    <td className="px-4 py-6 text-center" colSpan={8}>
                       Carregando...
                     </td>
                   </tr>
                 ) : err ? (
                   <tr>
-                    <td className="px-4 py-6 text-center text-red-600" colSpan={7}>
+                    <td className="px-4 py-6 text-center text-red-600" colSpan={8}>
                       {err}
                     </td>
                   </tr>
                 ) : rows.length === 0 ? (
                   <tr>
-                    <td className="px-4 py-6 text-center text-gray-500" colSpan={7}>
+                    <td className="px-4 py-6 text-center text-gray-500" colSpan={8}>
                       Nenhum usuário encontrado.
                     </td>
                   </tr>
@@ -478,6 +542,9 @@ export default function UsuariosPage() {
                       <td className="px-4 py-3">{r.name}</td>
                       <td className="px-4 py-3">{r.email}</td>
                       <td className="px-4 py-3">{labelRole(r.role)}</td>
+                      <td className="px-4 py-3">
+                        <UnitChips units={r.units ?? []} />
+                      </td>
                       <td className="px-4 py-3">{truthy(r.isActive) ? "Sim" : "Não"}</td>
                       <td className="px-4 py-3">{formatDate(r.createdAt)}</td>
                       <td className="px-4 py-3">
@@ -791,4 +858,35 @@ async function safeJson(r: Response) {
   } catch {
     return null as any;
   }
+}
+
+/** Unidades do usuário: a principal em destaque; mostra até 3 e resume o resto ("+2"). */
+function UnitChips({ units }: { units: NonNullable<Row["units"]> }) {
+  if (units.length === 0) return <span className="text-gray-400">—</span>;
+  const shown = units.slice(0, 3);
+  const rest = units.length - shown.length;
+  return (
+    <div className="flex flex-wrap gap-1">
+      {shown.map((u) => (
+        <span
+          key={u.id}
+          title={`${u.code} — ${u.name}${u.isPrimary ? " (principal)" : ""}`}
+          className={
+            "rounded-full border px-2 py-0.5 text-xs " +
+            (u.isPrimary ? "border-brand-800 bg-brand-50 text-brand-800" : "border-gray-200 bg-gray-50 text-gray-700")
+          }
+        >
+          {u.code}
+        </span>
+      ))}
+      {rest > 0 && (
+        <span
+          title={units.slice(3).map((u) => `${u.code} — ${u.name}`).join("\n")}
+          className="rounded-full border border-gray-200 px-2 py-0.5 text-xs text-gray-500"
+        >
+          +{rest}
+        </span>
+      )}
+    </div>
+  );
 }
