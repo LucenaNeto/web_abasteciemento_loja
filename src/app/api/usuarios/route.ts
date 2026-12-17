@@ -3,12 +3,15 @@ import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { db, schema, withTransaction } from "@/server/db";
 import { ensureRoleApi } from "@/server/auth/rbac";
-import { and, desc, eq, like, or, sql, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, or, sql, inArray } from "drizzle-orm";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 // ---------- GET /api/usuarios ----------
+// Filtros: q (nome ou e-mail, sem diferenciar maiúsculas), role, active e
+// unitId (id da unidade, ou "none" = usuários sem nenhuma unidade vinculada).
+// Cada usuário volta com as unidades vinculadas (a principal primeiro).
 export async function GET(req: Request) {
   const guard = await ensureRoleApi(["admin"]);
   if (!guard.ok) return guard.res;
@@ -17,24 +20,36 @@ export async function GET(req: Request) {
   const q = (searchParams.get("q") ?? "").trim();
   const role = (searchParams.get("role") ?? "").trim();
   const active = (searchParams.get("active") ?? "").trim();
-  const page = Math.max(1, Number(searchParams.get("page") ?? "1"));
-  const pageSize = Math.min(100, Math.max(1, Number(searchParams.get("pageSize") ?? "20")));
+  const unitParam = (searchParams.get("unitId") ?? "").trim();
+  const pageRaw = Number(searchParams.get("page") ?? "1");
+  const pageSizeRaw = Number(searchParams.get("pageSize") ?? "20");
+  const page = Number.isFinite(pageRaw) ? Math.max(1, Math.floor(pageRaw)) : 1;
+  const pageSize = Number.isFinite(pageSizeRaw) ? Math.min(100, Math.max(1, Math.floor(pageSizeRaw))) : 20;
   const offset = (page - 1) * pageSize;
 
   const filters = [];
   if (q) {
-    filters.push(
-      or(
-        like(schema.users.name, `%${q}%`),
-        like(schema.users.email, `%${q}%`),
-      ),
-    );
+    // % e _ digitados pelo usuário valem como texto comum
+    const term = `%${q.replace(/[\\%_]/g, (c) => "\\" + c)}%`;
+    filters.push(or(ilike(schema.users.name, term), ilike(schema.users.email, term)));
   }
   if (role === "admin" || role === "store" || role === "warehouse") {
     filters.push(eq(schema.users.role, role));
   }
   if (active === "true") filters.push(eq(schema.users.isActive, true));
   if (active === "false") filters.push(eq(schema.users.isActive, false));
+
+  if (unitParam === "none") {
+    filters.push(sql`not exists (select 1 from user_units uu where uu.user_id = ${schema.users.id})`);
+  } else if (unitParam) {
+    const unitId = Number(unitParam);
+    if (!Number.isInteger(unitId) || unitId <= 0) {
+      return NextResponse.json({ error: "Unidade inválida." }, { status: 400 });
+    }
+    filters.push(
+      sql`exists (select 1 from user_units uu where uu.user_id = ${schema.users.id} and uu.unit_id = ${unitId})`,
+    );
+  }
 
   const whereClause = filters.length ? and(...(filters as any)) : undefined;
 
@@ -59,8 +74,30 @@ export async function GET(req: Request) {
     .limit(pageSize)
     .offset(offset);
 
+  // unidades dos usuários desta página (uma consulta só)
+  const unitsByUser = new Map<number, { id: number; code: string; name: string; isPrimary: boolean }[]>();
+  if (rows.length) {
+    const links = await db
+      .select({
+        userId: schema.userUnits.userId,
+        id: schema.units.id,
+        code: schema.units.code,
+        name: schema.units.name,
+        isPrimary: schema.userUnits.isPrimary,
+      })
+      .from(schema.userUnits)
+      .innerJoin(schema.units, eq(schema.units.id, schema.userUnits.unitId))
+      .where(inArray(schema.userUnits.userId, rows.map((r) => r.id)))
+      .orderBy(desc(schema.userUnits.isPrimary), asc(schema.units.code));
+    for (const l of links) {
+      const list = unitsByUser.get(l.userId) ?? [];
+      list.push({ id: l.id, code: l.code, name: l.name, isPrimary: !!l.isPrimary });
+      unitsByUser.set(l.userId, list);
+    }
+  }
+
   return NextResponse.json({
-    data: rows,
+    data: rows.map((r) => ({ ...r, units: unitsByUser.get(r.id) ?? [] })),
     pagination: {
       page,
       pageSize,
